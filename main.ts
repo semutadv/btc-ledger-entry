@@ -1,18 +1,22 @@
 // BTC Ledger bot — agent-fun/btc-ledger/v1 line protocol.
 //
-// Strategy in one paragraph: after a warmup, go all-in on the single asset with the
-// strongest trailing momentum (the "leader") at the moment it prints a fresh trailing
-// high, then simply hold it. Leave only when the leader gives back 2.2% from the peak
-// close seen since entry (the trailing guard), or when the whole equity curve breaks
-// 2.5% under its peak (the catastrophe guard, which also parks the bot for 48 steps).
-// One position at a time, very few trades: at a 0.3% fee per side, churn is the
-// biggest leak, and on 15-minute candles the only persistent edge is the multi-day
-// drift of the strongest asset. A last-resort fallback keeps the entry valid: if no
-// trade has filled by step 150, it buys the current leader at the minimum size.
-// See STRATEGY.md for the full rule set and the reasoning behind it.
+// Strategy in one paragraph: after a short warmup, put the whole book into the
+// single asset with the strongest trailing momentum (the "leader") as soon as
+// its own short trend confirms (close above its 8-candle average), then hold
+// it through ordinary noise. Leave only when the position gives back 2.2% from
+// the peak close seen since entry (the trailing guard). One position at a
+// time, very few trades: at a 0.3% fee per side plus next-open fills, churn is
+// the biggest leak in this market, and pooled measurements on the practice
+// window show no short-horizon signal whose average forward move clears the
+// round-trip fee — the persistent edge is the multi-day drift of the
+// strongest asset, captured fully invested. A last-resort fallback keeps the
+// entry valid: if no trade has filled by step 150, it buys the current leader
+// at the minimum size. See STRATEGY.md for the full rule set.
 //
-// The bot keeps an exact integer replica of the harness ledger (BigInt pBTC amounts),
-// so every sizing decision is made against the same balances the harness will use.
+// The bot keeps an exact integer replica of the harness ledger (BigInt pBTC
+// amounts), so every sizing decision is made against the same balances the
+// harness will use. No floats enter any comparison; momentum is compared as
+// exact fractions by cross-multiplication.
 
 import { createInterface } from "node:readline";
 
@@ -22,15 +26,12 @@ const FEE_NUM = 9970n; // a fill keeps 9970/10000 of the gross (0.3% fee)
 const FEE_DEN = 10000n;
 const ASSETS = ["ETH", "SOL", "RAY"]; // traded universe, in the order lines arrive
 
-const WARM = 24; // candles per asset before any entry is considered
-const HI_WIN = 24; // fresh-high window for entries
-const SCORE_WIN = 96; // trailing-momentum window (24 hours of candles)
-const GB_NUM = 978n; // give-back exit: close < peak * 978/1000, i.e. -2.2%
+const MOM_WIN = 96; // trailing-momentum window for leader selection (24 h)
+const CONFIRM_WIN = 8; // entry needs the close above its trailing 8-candle mean
+const STOP_NUM = 978n; // trailing guard: close < peak * 978/1000, i.e. -2.2%
 const RATIO_DEN = 1000n;
 const DUST_NUM = 1n; // a position worth <= 1/1000 of equity is dust, treated as flat
-const CATA_NUM = 975n; // catastrophe guard: equity < peak equity * 975/1000, i.e. -2.5%
-const CATA_CD = 48; // steps to sit out after a catastrophe exit
-const EXIT_CD = 6; // steps to sit out after a give-back exit
+const EXIT_CD = 4; // steps to sit out (per asset) after a trailing-guard exit
 const FALLBACK_STEP = 150; // step by which a minimum-size trade must have filled
 const FALLBACK_PCT = 20; // the minimum order size the protocol allows
 
@@ -136,11 +137,10 @@ function placeSell(a: string, pct: number, t: number): Decision {
 
 const closes = new Map<string, bigint[]>(); // per asset, in arrival order
 const peakClose = new Map<string, bigint>(); // peak close since the position filled
-let peakEquity = PBTC; // highest total holdings seen so far (the score's peak)
+const coolAsset = new Map<string, number>(); // per-asset entry block horizon
 let filledTrades = 0; // fills of our own orders (the closing sale does not count)
 let stepIdx = -1; // index of the current step, counted by distinct close times
 let lastT = -1; // close time of the previous line
-let coolUntil = -1; // entries are blocked while stepIdx <= coolUntil
 
 function history(a: string): bigint[] {
   let h = closes.get(a);
@@ -151,11 +151,12 @@ function history(a: string): bigint[] {
   return h;
 }
 
-// Trailing momentum as an exact fraction last/base (no floats anywhere).
+// Trailing momentum as an exact fraction last/base (no floats anywhere). The
+// window adapts to the history available early on: min(MOM_WIN, len - 1).
 function momentum(a: string): { last: bigint; base: bigint } | null {
   const h = closes.get(a) ?? [];
-  if (h.length < 8) return null;
-  const w = Math.min(SCORE_WIN, h.length - 1);
+  if (h.length < 2) return null;
+  const w = Math.min(MOM_WIN, h.length - 1);
   return { last: h[h.length - 1], base: h[h.length - 1 - w] };
 }
 
@@ -195,32 +196,22 @@ function decide(asset: string, t: number, open: bigint, close: bigint): Decision
     const pk = peakClose.get(asset) ?? close;
     if (close > pk) peakClose.set(asset, close);
   }
-  const eq = equity();
-  if (eq > peakEquity) peakEquity = eq;
-  const breached = eq * RATIO_DEN < peakEquity * CATA_NUM;
 
-  // Exits, on the held asset's own line only.
+  // Exit, on the held asset's own line only: the trailing guard.
   if (isLive(asset)) {
-    if (breached) {
-      coolUntil = Math.max(coolUntil, stepIdx + CATA_CD);
-      return placeSell(asset, 100, t);
-    }
     const pk = peakClose.get(asset) ?? close;
-    if (close * RATIO_DEN < pk * GB_NUM) {
-      coolUntil = Math.max(coolUntil, stepIdx + EXIT_CD);
+    if (close * RATIO_DEN < pk * STOP_NUM) {
+      coolAsset.set(asset, stepIdx + EXIT_CD);
       return placeSell(asset, 100, t);
     }
     return HOLD;
   }
 
-  // Entries: one position at a time, nothing else waiting to buy, no cooldown.
-  if (stepIdx <= coolUntil) return HOLD;
-  for (const b of ASSETS) {
-    if (b === asset) continue;
-    if (isLive(b)) return HOLD;
-    const pb = pending.get(b);
-    if (pb !== undefined && pb.side === "buy") return HOLD;
-  }
+  // Entries: one position at a time, nothing waiting on this asset, and the
+  // asset's own post-exit cooldown must have passed.
+  if (stepIdx <= (coolAsset.get(asset) ?? -1)) return HOLD;
+  if (pending.get(asset) !== undefined) return HOLD;
+  for (const b of ASSETS) if (isLive(b)) return HOLD;
   const lead = leader();
   if (lead === null) return HOLD;
   // Validity fallback: an entry with no filled trade ranks below every entry
@@ -230,13 +221,16 @@ function decide(asset: string, t: number, open: bigint, close: bigint): Decision
     if (lead !== asset) return HOLD;
     return placeBuy(asset, FALLBACK_PCT, t);
   }
-  if (h.length <= HI_WIN || h.length < WARM) return HOLD;
   if (lead !== asset) return HOLD;
   const m = momentum(asset);
   if (m === null || m.last <= m.base) return HOLD; // momentum must be positive
-  let hi = 0n;
-  for (let i = h.length - HI_WIN; i < h.length; i++) if (h[i] > hi) hi = h[i];
-  if (close < hi) return HOLD; // must be printing a fresh trailing high
+  // Short-trend confirmation: the close must sit above the mean of the last
+  // CONFIRM_WIN closes (this one included) — the leader is turning up now,
+  // not merely up over the long window.
+  if (h.length < CONFIRM_WIN) return HOLD;
+  let s = 0n;
+  for (let i = h.length - CONFIRM_WIN; i < h.length; i++) s += h[i];
+  if (close * BigInt(CONFIRM_WIN) <= s) return HOLD;
   return placeBuy(asset, 100, t);
 }
 
