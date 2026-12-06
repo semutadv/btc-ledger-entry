@@ -1,10 +1,14 @@
 // BTC Ledger bot — agent-fun/btc-ledger/v1 line protocol.
 //
-// Strategy in one paragraph: after a short warmup, put the whole book into the
-// single asset with the strongest trailing momentum (the "leader") as soon as
-// its own short trend confirms (close above its 8-candle average), then hold
-// it through ordinary noise. Leave only when the position gives back 2.2% from
-// the peak close seen since entry (the trailing guard). One position at a
+// Strategy in one paragraph: after a 16-step warmup, put the whole book into
+// the single asset with the strongest trailing momentum (the "leader") as
+// soon as its own short trend confirms (close above its 8-candle average),
+// then hold it through ordinary noise. Leave only when the position gives
+// back 2.2% from the peak close seen since entry (the trailing guard), or
+// when the whole book is marked 2.0% under its peak value (the equity brake,
+// which then parks the bot for 96 steps: a sliding book is one whose trend
+// call was wrong, and since the score multiplies by the worst drawdown,
+// capping a slide matters more than re-entering fast). One position at a
 // time, very few trades: at a 0.3% fee per side plus next-open fills, churn is
 // the biggest leak in this market, and pooled measurements on the practice
 // window show no short-horizon signal whose average forward move clears the
@@ -27,11 +31,14 @@ const FEE_DEN = 10000n;
 const ASSETS = ["ETH", "SOL", "RAY"]; // traded universe, in the order lines arrive
 
 const MOM_WIN = 96; // trailing-momentum window for leader selection (24 h)
+const WARMUP = 16; // no entries before this step: rankings on fewer candles are noise
 const CONFIRM_WIN = 8; // entry needs the close above its trailing 8-candle mean
 const STOP_NUM = 978n; // trailing guard: close < peak * 978/1000, i.e. -2.2%
+const BRAKE_NUM = 980n; // equity brake: equity < peak equity * 980/1000, i.e. -2.0%
 const RATIO_DEN = 1000n;
 const DUST_NUM = 1n; // a position worth <= 1/1000 of equity is dust, treated as flat
 const EXIT_CD = 4; // steps to sit out (per asset) after a trailing-guard exit
+const BRAKE_CD = 96; // steps to sit out (whole book) after an equity-brake exit
 const FALLBACK_STEP = 150; // step by which a minimum-size trade must have filled
 const FALLBACK_PCT = 20; // the minimum order size the protocol allows
 
@@ -138,6 +145,8 @@ function placeSell(a: string, pct: number, t: number): Decision {
 const closes = new Map<string, bigint[]>(); // per asset, in arrival order
 const peakClose = new Map<string, bigint>(); // peak close since the position filled
 const coolAsset = new Map<string, number>(); // per-asset entry block horizon
+let peakEquity = PBTC; // highest total holdings seen so far (the score's peak)
+let coolUntil = -1; // whole-book entry block horizon (the equity brake's sit-out)
 let filledTrades = 0; // fills of our own orders (the closing sale does not count)
 let stepIdx = -1; // index of the current step, counted by distinct close times
 let lastT = -1; // close time of the previous line
@@ -196,9 +205,18 @@ function decide(asset: string, t: number, open: bigint, close: bigint): Decision
     const pk = peakClose.get(asset) ?? close;
     if (close > pk) peakClose.set(asset, close);
   }
+  const eq = equity();
+  if (eq > peakEquity) peakEquity = eq;
+  const brake = eq * RATIO_DEN < peakEquity * BRAKE_NUM;
 
-  // Exit, on the held asset's own line only: the trailing guard.
+  // Exits, on the held asset's own line only: the equity brake first (it
+  // judges the whole book), then the trailing guard.
   if (isLive(asset)) {
+    if (brake) {
+      coolUntil = Math.max(coolUntil, stepIdx + BRAKE_CD);
+      coolAsset.set(asset, stepIdx + EXIT_CD);
+      return placeSell(asset, 100, t);
+    }
     const pk = peakClose.get(asset) ?? close;
     if (close * RATIO_DEN < pk * STOP_NUM) {
       coolAsset.set(asset, stepIdx + EXIT_CD);
@@ -207,8 +225,10 @@ function decide(asset: string, t: number, open: bigint, close: bigint): Decision
     return HOLD;
   }
 
-  // Entries: one position at a time, nothing waiting on this asset, and the
-  // asset's own post-exit cooldown must have passed.
+  // Entries: one position at a time, nothing waiting on this asset, the
+  // warmup past, and neither cooldown (brake sit-out, per-asset) in force.
+  if (stepIdx < WARMUP) return HOLD;
+  if (stepIdx <= coolUntil) return HOLD;
   if (stepIdx <= (coolAsset.get(asset) ?? -1)) return HOLD;
   if (pending.get(asset) !== undefined) return HOLD;
   for (const b of ASSETS) if (isLive(b)) return HOLD;
